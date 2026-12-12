@@ -116,7 +116,7 @@ function fillPreferencesWindow(window) {
 
     const rankingSwitchRow = new Adw.ActionRow({
         title: '显示进程排行',
-        subtitle: '在插件下拉菜单中展示 CPU、内存、网络占用前 N 的进程。',
+        subtitle: '开启后持续采集 CPU、内存和网络排行，收起菜单后仍按刷新间隔更新。',
     });
     const rankingSwitch = new Gtk.Switch({
         valign: Gtk.Align.CENTER,

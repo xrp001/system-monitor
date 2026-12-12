@@ -45,9 +45,17 @@ fi
 echo "创建扩展目录: $EXTENSION_DIR"
 mkdir -p "$EXTENSION_DIR"
 
+# 先在同一文件系统编译成功，再替换旧版，避免覆盖运行中的程序。
+RANKING_TMP=$(mktemp "$EXTENSION_DIR/.ranking.XXXXXXXX")
+trap 'rm -f "$RANKING_TMP"' EXIT
+cc -O2 -Wall -Wextra "$SOURCE_DIR/ranking.c" -o "$RANKING_TMP"
+chmod 755 "$RANKING_TMP"
+mv "$RANKING_TMP" "$EXTENSION_DIR/ranking"
+trap - EXIT
+
 # 复制文件
 echo "复制扩展文件..."
-cp "$SOURCE_DIR/extension.js" "$EXTENSION_DIR/"
+cp "$SOURCE_DIR/extension.js" "$SOURCE_DIR/sampler.js" "$EXTENSION_DIR/"
 cp "$SOURCE_DIR/stylesheet.css" "$EXTENSION_DIR/"
 cp "$SOURCE_DIR/prefs.js" "$EXTENSION_DIR/"
 

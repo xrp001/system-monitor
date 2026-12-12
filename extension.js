@@ -1,10 +1,12 @@
 const { Gio, GLib, GObject, St, Clutter } = imports.gi;
-const ByteArray = imports.byteArray;
 
 const Main = imports.ui.main;
 const PanelMenu = imports.ui.panelMenu;
 const PopupMenu = imports.ui.popupMenu;
 const ExtensionUtils = imports.misc.extensionUtils;
+
+const Me = ExtensionUtils.getCurrentExtension();
+const { ProcfsSampler, readTextFile, clamp } = Me.imports.sampler;
 
 const SETTINGS_SCHEMA = 'org.gnome.shell.extensions.system-monitor-beautiful';
 const REFRESH_INTERVAL_OPTIONS = [1, 2, 3, 5, 10];
@@ -14,45 +16,6 @@ const SHOW_PROCESS_RANKING_KEY = 'show-process-ranking';
 const PROCESS_RANKING_LIMIT_KEY = 'process-ranking-limit';
 const PROCESS_RANKING_MIN = 1;
 const PROCESS_RANKING_MAX = 10;
-
-function runCommand(command) {
-    try {
-        const [ok, stdout] = GLib.spawn_command_line_sync(command);
-        if (!ok)
-            return null;
-
-        return ByteArray.toString(stdout);
-    } catch (error) {
-        log(`[system-monitor-beautiful] Failed to run ${command}: ${error.message}`);
-        return null;
-    }
-}
-
-function getPageSize() {
-    if (typeof GLib.get_page_size === 'function')
-        return GLib.get_page_size();
-
-    const output = runCommand('getconf PAGESIZE');
-    const value = Number.parseInt((output || '').trim(), 10);
-    return Number.isNaN(value) || value <= 0 ? 4096 : value;
-}
-
-function readTextFile(path) {
-    try {
-        const [ok, contents] = GLib.file_get_contents(path);
-        if (!ok)
-            return null;
-
-        return ByteArray.toString(contents);
-    } catch (error) {
-        log(`[system-monitor-beautiful] Failed to read ${path}: ${error.message}`);
-        return null;
-    }
-}
-
-function clamp(value, min, max) {
-    return Math.max(min, Math.min(max, value));
-}
 
 function formatPercent(value) {
     if (value === null || Number.isNaN(value))
@@ -106,7 +69,7 @@ function formatProcessIdentity(process) {
 
 function formatPidLabel(process) {
     if (process?.pids && process.pids.length > 0) {
-        const sortedPids = [...process.pids].sort((left, right) => left - right);
+        const sortedPids = process.pids;
         const preview = sortedPids.slice(0, 3).join(',');
         return sortedPids.length > 3
             ? `${preview} +${sortedPids.length - 3}`
@@ -114,35 +77,6 @@ function formatPidLabel(process) {
     }
 
     return `${process?.pid ?? '--'}`;
-}
-
-function aggregateProcessesByName(processes, metricKeys) {
-    const aggregated = new Map();
-
-    for (const process of processes) {
-        const name = process?.name || 'unknown';
-        let existing = aggregated.get(name);
-
-        if (!existing) {
-            existing = {
-                name,
-                pids: [],
-            };
-
-            for (const key of metricKeys)
-                existing[key] = 0;
-
-            aggregated.set(name, existing);
-        }
-
-        if (process?.pid !== undefined && process?.pid !== null && !existing.pids.includes(process.pid))
-            existing.pids.push(process.pid);
-
-        for (const key of metricKeys)
-            existing[key] += process[key] ?? 0;
-    }
-
-    return [...aggregated.values()];
 }
 
 function toggleStyleClass(actor, className, enabled) {
@@ -155,424 +89,13 @@ function toggleStyleClass(actor, className, enabled) {
         actor.remove_style_class_name(className);
 }
 
-class ProcfsSampler {
-    constructor() {
-        this._previousCpu = null;
-        this._previousNetwork = null;
-        this._activeInterface = null;
-        this._smoothedDownloadRate = null;
-        this._smoothedUploadRate = null;
-        this._previousProcessCpu = null;
-        this._previousProcessNetwork = null;
-        this._pageSize = getPageSize();
-        this._cpuCount = Math.max(1, GLib.get_num_processors());
+const RankingSwitch = GObject.registerClass(
+class RankingSwitch extends PopupMenu.PopupSwitchMenuItem {
+    activate() {
+        // 和原生空格键行为一致，保留无障碍状态，不触发父菜单关闭。
+        this.toggle();
     }
-
-    sample(options = {}) {
-        const includeProcessRanking = options.includeProcessRanking ?? false;
-        const processLimit = clamp(options.processLimit ?? 3, PROCESS_RANKING_MIN, PROCESS_RANKING_MAX);
-        const timestampUs = GLib.get_monotonic_time();
-        const cpuSnapshot = this._readCpuSnapshot();
-        const memorySnapshot = this._readMemorySnapshot();
-        const networkSnapshot = this._readNetworkSnapshot();
-        const activeInterface = this._selectNetworkInterface(networkSnapshot);
-
-        let cpuUsage = null;
-        if (this._previousCpu && cpuSnapshot) {
-            const totalDelta = cpuSnapshot.total - this._previousCpu.total;
-            const idleDelta = cpuSnapshot.idle - this._previousCpu.idle;
-
-            if (totalDelta > 0)
-                cpuUsage = clamp(((totalDelta - idleDelta) / totalDelta) * 100, 0, 100);
-        }
-
-        let downloadRate = null;
-        let uploadRate = null;
-
-        if (this._previousNetwork && activeInterface) {
-            const current = networkSnapshot[activeInterface];
-            const previous = this._previousNetwork.interfaces[activeInterface];
-            const elapsedSeconds = (timestampUs - this._previousNetwork.timestampUs) / 1_000_000;
-
-            if (current && previous && elapsedSeconds > 0) {
-                const rxDelta = Math.max(0, current.rxBytes - previous.rxBytes);
-                const txDelta = Math.max(0, current.txBytes - previous.txBytes);
-
-                downloadRate = rxDelta / elapsedSeconds;
-                uploadRate = txDelta / elapsedSeconds;
-            }
-        }
-
-        downloadRate = this._smoothRate(downloadRate, '_smoothedDownloadRate');
-        uploadRate = this._smoothRate(uploadRate, '_smoothedUploadRate');
-
-        let processRanking = null;
-        if (includeProcessRanking) {
-            processRanking = this._sampleProcessRanking({
-                processLimit,
-                timestampUs,
-                cpuSnapshot,
-            });
-        } else {
-            this._previousProcessCpu = null;
-            this._previousProcessNetwork = null;
-        }
-
-        this._previousCpu = cpuSnapshot;
-        this._previousNetwork = {
-            timestampUs,
-            interfaces: networkSnapshot,
-        };
-        this._activeInterface = activeInterface;
-
-        return {
-            cpuUsage,
-            memoryTotal: memorySnapshot.totalBytes,
-            memoryUsed: memorySnapshot.usedBytes,
-            memoryUsage: memorySnapshot.usagePercent,
-            downloadRate,
-            uploadRate,
-            activeInterface,
-            processRanking,
-        };
-    }
-
-    _sampleProcessRanking({ processLimit, timestampUs, cpuSnapshot }) {
-        const processes = this._readProcessSnapshots();
-        const networkSnapshot = this._readPerProcessNetworkSnapshot();
-        const hadPreviousProcessCpu = this._previousProcessCpu !== null;
-        const hadPreviousProcessNetwork = this._previousProcessNetwork !== null;
-        const cpuTotalDelta = this._previousCpu && cpuSnapshot
-            ? Math.max(0, cpuSnapshot.total - this._previousCpu.total)
-            : 0;
-        const networkElapsedSeconds = this._previousProcessNetwork
-            ? Math.max(0, (timestampUs - this._previousProcessNetwork.timestampUs) / 1_000_000)
-            : 0;
-
-        const cpuRanking = [];
-        const memoryRanking = [];
-        const networkRanking = [];
-
-        for (const process of processes.values()) {
-            memoryRanking.push(process);
-
-            if (!this._previousProcessCpu || cpuTotalDelta <= 0)
-                continue;
-
-            const previousProcess = this._previousProcessCpu.get(process.pid);
-            if (!previousProcess)
-                continue;
-
-            const cpuDelta = Math.max(0, process.cpuTime - previousProcess.cpuTime);
-            if (cpuDelta <= 0)
-                continue;
-
-            cpuRanking.push({
-                pid: process.pid,
-                name: process.name,
-                cpuUsage: (cpuDelta / cpuTotalDelta) * this._cpuCount * 100,
-            });
-        }
-
-        for (const process of networkSnapshot.values()) {
-            if (!this._previousProcessNetwork || networkElapsedSeconds <= 0)
-                continue;
-
-            const previousProcess = this._previousProcessNetwork.processes.get(process.pid);
-            if (!previousProcess)
-                continue;
-
-            const downloadBytes = Math.max(0, process.downloadBytes - previousProcess.downloadBytes);
-            const uploadBytes = Math.max(0, process.uploadBytes - previousProcess.uploadBytes);
-            const totalBytes = downloadBytes + uploadBytes;
-            if (totalBytes <= 0)
-                continue;
-
-            networkRanking.push({
-                pid: process.pid,
-                name: process.name,
-                downloadRate: downloadBytes / networkElapsedSeconds,
-                uploadRate: uploadBytes / networkElapsedSeconds,
-                totalRate: totalBytes / networkElapsedSeconds,
-            });
-        }
-
-        const nextProcessCpu = new Map();
-        for (const process of processes.values()) {
-            nextProcessCpu.set(process.pid, {
-                cpuTime: process.cpuTime,
-                name: process.name,
-            });
-        }
-        this._previousProcessCpu = nextProcessCpu;
-        this._previousProcessNetwork = {
-            timestampUs,
-            processes: networkSnapshot,
-        };
-
-        const aggregatedCpuRanking = aggregateProcessesByName(cpuRanking, ['cpuUsage'])
-            .sort((left, right) => right.cpuUsage - left.cpuUsage)
-            .slice(0, processLimit);
-        const aggregatedMemoryRanking = aggregateProcessesByName(memoryRanking, ['memoryBytes'])
-            .sort((left, right) => right.memoryBytes - left.memoryBytes)
-            .slice(0, processLimit);
-        const aggregatedNetworkRanking = aggregateProcessesByName(networkRanking, ['downloadRate', 'uploadRate', 'totalRate'])
-            .sort((left, right) => right.totalRate - left.totalRate)
-            .slice(0, processLimit);
-
-        return {
-            cpuReady: hadPreviousProcessCpu && cpuTotalDelta > 0,
-            networkReady: hadPreviousProcessNetwork && networkElapsedSeconds > 0,
-            cpu: aggregatedCpuRanking,
-            memory: aggregatedMemoryRanking,
-            network: aggregatedNetworkRanking,
-        };
-    }
-
-    _smoothRate(value, key) {
-        if (value === null || value === undefined || Number.isNaN(value)) {
-            this[key] = null;
-            return null;
-        }
-
-        const alpha = 0.35;
-        if (this[key] === null) {
-            this[key] = value;
-            return value;
-        }
-
-        this[key] = (alpha * value) + ((1 - alpha) * this[key]);
-        return this[key];
-    }
-
-    _readCpuSnapshot() {
-        const text = readTextFile('/proc/stat');
-        if (!text)
-            return null;
-
-        const line = text.split('\n').find(currentLine => currentLine.startsWith('cpu '));
-        if (!line)
-            return null;
-
-        const parts = line.trim().split(/\s+/).slice(1).map(Number);
-        if (parts.length < 4 || parts.some(Number.isNaN))
-            return null;
-
-        const idle = (parts[3] || 0) + (parts[4] || 0);
-        const total = parts.reduce((sum, value) => sum + value, 0);
-        return { idle, total };
-    }
-
-    _readMemorySnapshot() {
-        const text = readTextFile('/proc/meminfo');
-        if (!text)
-            return { totalBytes: null, usedBytes: null, usagePercent: null };
-
-        const values = {};
-        for (const line of text.split('\n')) {
-            const match = line.match(/^(\w+):\s+(\d+)\s+kB$/);
-            if (!match)
-                continue;
-
-            values[match[1]] = Number(match[2]) * 1024;
-        }
-
-        const totalBytes = values.MemTotal ?? null;
-        const availableBytes = values.MemAvailable ?? values.MemFree ?? null;
-
-        if (!totalBytes || !availableBytes)
-            return { totalBytes, usedBytes: null, usagePercent: null };
-
-        const usedBytes = Math.max(0, totalBytes - availableBytes);
-        const usagePercent = clamp((usedBytes / totalBytes) * 100, 0, 100);
-
-        return { totalBytes, usedBytes, usagePercent };
-    }
-
-    _readProcessSnapshots() {
-        const snapshots = new Map();
-
-        try {
-            const procDir = Gio.File.new_for_path('/proc');
-            const enumerator = procDir.enumerate_children(
-                'standard::name',
-                Gio.FileQueryInfoFlags.NONE,
-                null
-            );
-
-            let info;
-            while ((info = enumerator.next_file(null)) !== null) {
-                const entry = info.get_name();
-                if (!/^\d+$/.test(entry))
-                    continue;
-
-                const statText = readTextFile(`/proc/${entry}/stat`);
-                if (!statText)
-                    continue;
-
-                const parsed = this._parseProcessStat(statText.trim());
-                if (!parsed)
-                    continue;
-
-                snapshots.set(parsed.pid, parsed);
-            }
-
-            enumerator.close(null);
-        } catch (error) {
-            log(`[system-monitor-beautiful] Failed to read /proc process list: ${error.message}`);
-        }
-
-        return snapshots;
-    }
-
-    _parseProcessStat(text) {
-        const leftParenthesis = text.indexOf('(');
-        const rightParenthesis = text.lastIndexOf(')');
-        if (leftParenthesis <= 0 || rightParenthesis <= leftParenthesis)
-            return null;
-
-        const pid = Number(text.slice(0, leftParenthesis).trim());
-        const name = text.slice(leftParenthesis + 1, rightParenthesis).trim();
-        const fields = text.slice(rightParenthesis + 2).trim().split(/\s+/);
-
-        if (fields.length < 22 || Number.isNaN(pid))
-            return null;
-
-        const utime = Number(fields[11]);
-        const stime = Number(fields[12]);
-        const rssPages = Number(fields[21]);
-        if ([utime, stime, rssPages].some(Number.isNaN))
-            return null;
-
-        return {
-            pid,
-            name,
-            cpuTime: utime + stime,
-            memoryBytes: Math.max(0, rssPages) * this._pageSize,
-        };
-    }
-
-    _readPerProcessNetworkSnapshot() {
-        const text = runCommand('ss -tinpH');
-        const snapshots = new Map();
-
-        if (!text)
-            return snapshots;
-
-        let currentProcesses = [];
-        for (const line of text.split('\n')) {
-            if (!line)
-                continue;
-
-            if (/^\s/.test(line)) {
-                if (currentProcesses.length === 0)
-                    continue;
-
-                const sentMatch = line.match(/bytes_sent:(\d+)/);
-                const receivedMatch = line.match(/bytes_received:(\d+)/);
-                if (!sentMatch || !receivedMatch)
-                    continue;
-
-                const uploadBytes = Number(sentMatch[1]);
-                const downloadBytes = Number(receivedMatch[1]);
-                for (const process of currentProcesses) {
-                    const existing = snapshots.get(process.pid) ?? {
-                        pid: process.pid,
-                        name: process.name,
-                        downloadBytes: 0,
-                        uploadBytes: 0,
-                    };
-
-                    existing.downloadBytes += downloadBytes;
-                    existing.uploadBytes += uploadBytes;
-                    snapshots.set(process.pid, existing);
-                }
-
-                continue;
-            }
-
-            currentProcesses = [];
-            const regex = /\("([^"]+)",pid=(\d+)/g;
-            let match;
-            while ((match = regex.exec(line)) !== null) {
-                const pid = Number(match[2]);
-                if (Number.isNaN(pid))
-                    continue;
-
-                currentProcesses.push({
-                    pid,
-                    name: match[1],
-                });
-            }
-        }
-
-        return snapshots;
-    }
-
-    _readNetworkSnapshot() {
-        const text = readTextFile('/proc/net/dev');
-        if (!text)
-            return {};
-
-        const snapshots = {};
-        for (const line of text.split('\n').slice(2)) {
-            if (!line.includes(':'))
-                continue;
-
-            const [rawName, rawStats] = line.split(':', 2);
-            const name = rawName.trim();
-            const stats = rawStats.trim().split(/\s+/).map(Number);
-            if (stats.length < 16 || stats.some(Number.isNaN))
-                continue;
-
-            snapshots[name] = {
-                rxBytes: stats[0],
-                txBytes: stats[8],
-            };
-        }
-
-        return snapshots;
-    }
-
-    _selectNetworkInterface(networkSnapshot) {
-        if (this._activeInterface && networkSnapshot[this._activeInterface])
-            return this._activeInterface;
-
-        const defaultInterface = this._readDefaultRouteInterface();
-        if (defaultInterface && networkSnapshot[defaultInterface])
-            return defaultInterface;
-
-        const candidates = Object.entries(networkSnapshot)
-            .filter(([name]) => name !== 'lo')
-            .sort((left, right) => {
-                const leftTotal = left[1].rxBytes + left[1].txBytes;
-                const rightTotal = right[1].rxBytes + right[1].txBytes;
-                return rightTotal - leftTotal;
-            });
-
-        return candidates.length > 0 ? candidates[0][0] : null;
-    }
-
-    _readDefaultRouteInterface() {
-        const text = readTextFile('/proc/net/route');
-        if (!text)
-            return null;
-
-        const lines = text.split('\n').slice(1);
-        for (const line of lines) {
-            const parts = line.trim().split(/\s+/);
-            if (parts.length < 2)
-                continue;
-
-            const iface = parts[0];
-            const destination = parts[1];
-            if (destination === '00000000' && iface !== 'lo')
-                return iface;
-        }
-
-        return null;
-    }
-}
+});
 
 const SystemMonitorIndicator = GObject.registerClass(
 class SystemMonitorIndicator extends PanelMenu.Button {
@@ -610,7 +133,10 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this._settingsChangedSignals.push(
             this._settings.connect(`changed::${SHOW_PROCESS_RANKING_KEY}`, () => {
                 this._syncProcessRankingControls();
-                this._update();
+                if (this._getShowProcessRanking())
+                    this._requestRanking();
+                else
+                    this._stopRanking();
             })
         );
         this._settingsChangedSignals.push(
@@ -670,9 +196,19 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(this._cpuDetailItem);
         this.menu.addMenuItem(this._memoryDetailItem);
         this.menu.addMenuItem(this._networkDetailItem);
+        this._swapItem = this._createMenuLabelItem('交换空间：--');
+        this._systemItem = this._createMenuLabelItem('系统负载：--');
+        this.menu.addMenuItem(this._swapItem);
+        this.menu.addMenuItem(this._systemItem);
+        this.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
+                this._updateDetails(this._lastSample);
+            if (open && this._processRankingSubMenu.menu.isOpen)
+                this._showRanking();
+        });
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        this._processRankingSwitch = new PopupMenu.PopupSwitchMenuItem('显示进程排行', this._getShowProcessRanking());
+        this._processRankingSwitch = new RankingSwitch('显示进程排行', this._getShowProcessRanking());
         this._processRankingSwitch.connect('toggled', (_item, state) => {
             if (this._settings.get_boolean(SHOW_PROCESS_RANKING_KEY) !== state)
                 this._settings.set_boolean(SHOW_PROCESS_RANKING_KEY, state);
@@ -681,6 +217,10 @@ class SystemMonitorIndicator extends PanelMenu.Button {
 
         this._processRankingSubMenu = new PopupMenu.PopupSubMenuMenuItem('进程排行');
         this.menu.addMenuItem(this._processRankingSubMenu);
+        this._processRankingSubMenu.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
+                this._showRanking();
+        });
         this._rebuildProcessRankingMenu();
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -696,6 +236,15 @@ class SystemMonitorIndicator extends PanelMenu.Button {
             this._refreshSubMenu.menu.addMenuItem(item);
             this._refreshItems.set(interval, item);
         }
+        this.menu.addAction('监控偏好设置…', () => ExtensionUtils.openPrefs());
+    }
+
+    _updateSystemDetails() {
+        const load = readTextFile('/proc/loadavg')?.trim().split(/\s+/).slice(0, 3).join(' / ');
+        const minutes = Math.floor(parseFloat(readTextFile('/proc/uptime')) / 60);
+        const uptime = Number.isFinite(minutes)
+            ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分` : '--';
+        this._systemItem.label.text = `运行 ${uptime} · 负载（1/5/15 分钟）${load || '--'}`;
     }
 
     _syncRefreshMenu() {
@@ -775,6 +324,8 @@ class SystemMonitorIndicator extends PanelMenu.Button {
     _syncProcessRankingControls() {
         const enabled = this._getShowProcessRanking();
         this._processRankingSwitch.setToggleState(enabled);
+        if (!enabled)
+            this._processRankingSubMenu.menu.close();
 
         if (this._processRankingSubMenu.actor)
             this._processRankingSubMenu.actor.visible = enabled;
@@ -808,24 +359,18 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         for (let index = 0; index < items.length; index += 1) {
             const item = items[index];
             const process = ranking[index];
-            item.label.text = process ? formatter(process, index) : (index === 0 ? emptyText : '');
+            const text = process ? formatter(process, index) : (index === 0 ? emptyText : '');
+            if (item.label.text !== text)
+                item.label.text = text;
         }
     }
 
     _updateProcessRankingMenu(processRanking) {
-        const enabled = this._getShowProcessRanking();
-        if (!enabled || !processRanking) {
-            this._updateRankingSection(this._processCpuItems, [], () => '', '已关闭');
-            this._updateRankingSection(this._processMemoryItems, [], () => '', '已关闭');
-            this._updateRankingSection(this._processNetworkItems, [], () => '', '已关闭');
-            return;
-        }
-
         this._updateRankingSection(
             this._processCpuItems,
             processRanking.cpu,
             process => `${formatProcessIdentity(process)} · ${formatPercent(process.cpuUsage)}`,
-            processRanking.cpuReady ? '暂无 CPU 变化' : '采样中，请稍候…'
+            processRanking.cpuReady ? '暂无 CPU 变化' : `采样中，约 ${this._getRefreshInterval()} 秒内更新…`
         );
         this._updateRankingSection(
             this._processMemoryItems,
@@ -837,7 +382,7 @@ class SystemMonitorIndicator extends PanelMenu.Button {
             this._processNetworkItems,
             processRanking.network,
             process => `${formatProcessIdentity(process)} · ↓${formatRate(process.downloadRate)} ↑${formatRate(process.uploadRate)}`,
-            processRanking.networkReady ? '暂无网络变化' : '采样中，请稍候…'
+            processRanking.networkReady ? '暂无网络变化' : `采样中，约 ${this._getRefreshInterval()} 秒内更新…`
         );
     }
 
@@ -860,10 +405,7 @@ class SystemMonitorIndicator extends PanelMenu.Button {
     }
 
     _update() {
-        const sample = this._sampler.sample({
-            includeProcessRanking: this._getShowProcessRanking(),
-            processLimit: this._getProcessRankingLimit(),
-        });
+        const sample = this._sampler.sample();
         const cpuAlert = sample.cpuUsage !== null && sample.cpuUsage >= this._getCpuAlertThreshold();
         const memoryAlert = sample.memoryUsage !== null && sample.memoryUsage >= this._getMemoryAlertThreshold();
 
@@ -874,6 +416,15 @@ class SystemMonitorIndicator extends PanelMenu.Button {
         toggleStyleClass(this._cpuLabel, 'chip-cpu-alert', cpuAlert);
         toggleStyleClass(this._memoryLabel, 'chip-memory-alert', memoryAlert);
 
+        this._lastSample = sample;
+        if (this.menu.isOpen)
+            this._updateDetails(sample);
+        if (this._getShowProcessRanking())
+            this._requestRanking();
+    }
+
+    _updateDetails(sample) {
+        this._updateSystemDetails();
         this._overviewItem.label.text = sample.activeInterface
             ? `接口 ${sample.activeInterface} · 每 ${this._getRefreshInterval()} 秒刷新`
             : `无活动网络接口 · 每 ${this._getRefreshInterval()} 秒刷新`;
@@ -885,10 +436,81 @@ class SystemMonitorIndicator extends PanelMenu.Button {
             ? `网络：${sample.activeInterface} · ↓${formatRate(sample.downloadRate)} · ↑${formatRate(sample.uploadRate)}`
             : '网络：未检测到活动接口';
 
-        this._updateProcessRankingMenu(sample.processRanking);
+        this._swapItem.label.text = sample.swapTotal === 0 ? '交换空间：未启用'
+            : `交换空间：${formatBytes(sample.swapUsed)} / ${formatBytes(sample.swapTotal)}`;
+    }
+
+    _showRanking() {
+        if (!this.menu.isOpen || !this._processRankingSubMenu.menu.isOpen)
+            return;
+
+        const expired = this._ranking && GLib.get_monotonic_time() - this._rankingTime >
+            (this._getRefreshInterval() + 1) * 1_000_000;
+        if (this._rankingError || expired) {
+            const message = expired ? '数据已过期，等待刷新…' : '采样失败，下次刷新时重试';
+            for (const items of [this._processCpuItems, this._processMemoryItems, this._processNetworkItems])
+                this._updateRankingSection(items, [], null, message);
+            return;
+        }
+        this._updateProcessRankingMenu(this._ranking ?? { cpu: [], memory: [], network: [] });
+    }
+
+    _stopRanking() {
+        this._ranking = null;
+        this._rankingError = false;
+        if (this._worker) {
+            this._worker.get_stdin_pipe().close(null);
+            this._worker = null;
+            this._output = null;
+        }
+        this._pending = false;
+    }
+
+    _requestRanking() {
+        if (this._pending)
+            return;
+
+        try {
+            if (!this._worker) {
+                this._worker = Gio.Subprocess.new(
+                    [`${Me.path}/ranking`],
+                    Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE);
+                this._output = new Gio.DataInputStream({ base_stream: this._worker.get_stdout_pipe() });
+            }
+            const worker = this._worker;
+            this._pending = true;
+            // 最多一个未完成的短请求，管道不会积压。
+            worker.get_stdin_pipe().write_all(`${this._getProcessRankingLimit()}\n`, null);
+            this._output.read_line_async(GLib.PRIORITY_DEFAULT, null, (stream, result) => {
+                if (this._worker !== worker)
+                    return;
+                this._pending = false;
+                try {
+                    const [line] = stream.read_line_finish_utf8(result);
+                    if (line === null)
+                        throw new Error('进程采样服务已退出');
+                    this._ranking = JSON.parse(line);
+                    this._rankingTime = GLib.get_monotonic_time();
+                    this._rankingError = false;
+                    this._showRanking();
+                } catch (error) {
+                    this._rankingFailed(error);
+                }
+            });
+        } catch (error) {
+            this._rankingFailed(error);
+        }
+    }
+
+    _rankingFailed(error) {
+        this._stopRanking();
+        logError(error);
+        this._rankingError = true;
+        this._showRanking();
     }
 
     destroy() {
+        this._stopRanking();
         if (this._timeoutId) {
             GLib.source_remove(this._timeoutId);
             this._timeoutId = 0;

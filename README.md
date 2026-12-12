@@ -6,18 +6,21 @@
 
 - 顶栏显示 **CPU 使用率**
 - 顶栏显示 **内存使用率**
+- 下拉菜单显示交换空间、运行时长、1/5/15 分钟负载，可直接打开偏好设置
 - 顶栏显示 **网络下载 / 上传速率**
 - 自动选择默认路由网卡，找不到时回退到最活跃网卡
 - 通过扩展菜单设置 **刷新间隔（1 / 2 / 3 / 5 / 10 秒）**
 - 下拉菜单支持开关显示 **CPU / 内存 / 网络 Top N 进程（含进程名与 PID）**
 - 偏好设置支持调整 **Top N 数量（1~10）**
 - 基于 `/proc/stat`、`/proc/meminfo`、`/proc/net/dev` 采样，低开销且精度适合常驻显示
-  - 进程排行开启后，会额外扫描 `/proc/<pid>/stat` 并调用 `ss -tinpH` 统计 TCP 连接流量
+  - 启用进程排行后，每个刷新周期都会扫描 `/proc/<pid>/stat` 并读取内核 TCP 计数器统计 TCP 连接流量
 
 ## 项目结构
 
 - `metadata.json`：扩展元数据
-- `extension.js`：顶栏 UI、采样与菜单逻辑
+- `extension.js`：顶栏 UI 与菜单逻辑
+- `sampler.js`：顶栏系统采样
+- `ranking.c`：按需启动的本地进程排行采集器
 - `prefs.js`：GNOME 扩展首选项界面（刷新间隔、告警阈值、进程排行设置）
 - `stylesheet.css`：样式
 - `schemas/`：GSettings schema
@@ -25,6 +28,8 @@
 - `uninstall.sh`：一键卸载脚本
 
 ## 安装方法
+
+从源码安装需要 `cc` 和 Linux 开发头文件（Ubuntu 可安装 `build-essential`）。
 
 ### 方法一：一键安装脚本（推荐）
 
@@ -68,7 +73,8 @@ rm -rf ~/.local/share/gnome-shell/extensions/system-monitor-beautiful@$USER
 
    ```bash
    mkdir -p ~/.local/share/gnome-shell/extensions/system-monitor-beautiful@$USER
-   cp extension.js prefs.js stylesheet.css "/tmp/metadata.json" ~/.local/share/gnome-shell/extensions/system-monitor-beautiful@$USER/
+   cc -O2 ranking.c -o ~/.local/share/gnome-shell/extensions/system-monitor-beautiful@$USER/ranking
+   cp extension.js sampler.js prefs.js stylesheet.css "/tmp/metadata.json" ~/.local/share/gnome-shell/extensions/system-monitor-beautiful@$USER/
    cp -r schemas ~/.local/share/gnome-shell/extensions/system-monitor-beautiful@$USER/
    ```
 
@@ -106,38 +112,35 @@ gnome-extensions info system-monitor-beautiful@$USER
 ## 建议验证项
 
 - CPU 高负载时，顶栏 CPU 百分比能够在 1~2 个刷新周期内明显上升
-- 大文件拷贝/下载时，网络上下行速率能持续变化，且无明显跳零抖动
+- 大文件拷贝/下载时，网络上下行速率能持续变化，停传一个完整周期后应归零（无其他流量时）
 - 打开多个应用后，内存百分比与 `free -h` / 系统监视器趋势一致
 - 将刷新间隔切换到 1/5/10 秒后，设置能持久化生效
-- 打开“显示进程排行”后，下拉菜单可在 1~2 个刷新周期内出现 CPU / 内存 / 网络 Top N 进程
+- 首次启用后，CPU 和网络排行需要两次采样；此后重新展开直接显示最近一轮结果
 
 ## 进程排行功能说明
 
 - 菜单内新增了 **“显示进程排行”** 开关，默认关闭
-- 打开后会显示三组排行：**CPU Top / 内存 Top / 网络 Top**
+- 打开后可展开三组排行：**CPU Top / 内存 Top / 网络 Top**
 - 每项展示格式为：`进程名 (PID)`
 - `N` 可在扩展首选项中设置，范围为 **1~10**
-- 网络排行当前基于 `ss -tinpH`，主要覆盖 **TCP 连接**；对无 TCP 连接或权限不可见的进程可能无法统计
+- 网络排行当前基于 Linux `INET_DIAG` 和 `/proc/<pid>/fd`，主要覆盖 **TCP 连接**；对无 TCP 连接或权限不可见的进程可能无法统计
+
+## 统计口径与验证
+
+- 顶栏 CPU 按整机计，进程按单核 100% 计。内存使用量为总量减可用量；同名进程 RSS 求和含共享页，不能当作独占内存。
+- 网卡显示最近一个采样周期的字节差除以实际秒数，网卡切换或计数器回退时等待新基线。优先使用可用的低度量值 IPv4 默认路由。
+- 进程网络只计算前后两次都能观测且能唯一归属的 TCP 连接增量。不含 UDP、采样间隔内消失的连接、跨进程共享或无权限的连接；不能用作总流量计费。网卡和进程速率并非同一口径。
+
+```bash
+cc -O2 -Wall -Wextra -Werror ranking.c -o /tmp/monitor-ranking-$$
+python3 tests/accuracy.py /tmp/monitor-ranking-$$
+gjs tests/sampler.js
+rm /tmp/monitor-ranking-$$
+```
 
 ## 开销评估
 
-在当前机器上做了一个粗略基准（约 **662** 个进程）：
-
-- 仅读取全部 `/proc/<pid>/stat`：约 **0.01s / 次**
-- 执行一次 `ss -tinpH`：约 **0.03 ~ 0.04s / 次**
-
-据此估算：
-
-- **关闭进程排行时**：维持当前低开销实现，几乎不增加额外负担
-- **开启进程排行且 1 秒刷新时**：相比当前版本，额外增加约 **40~50ms/秒** 的采样工作量，折合约 **4%~5% 单核 CPU 时间** 的量级
-- **开启进程排行且 3 秒刷新时**：额外负担约降到 **1%~2% 单核 CPU 时间**
-- **开启进程排行且 5~10 秒刷新时**：通常降到 **<1% 单核 CPU 时间**
-- **常驻内存增量**：主要来自保存两次进程快照和菜单项，预计约 **数百 KiB 到 1~2 MiB**；另外 `ss` 进程会短暂产生瞬时内存占用，但不会长期驻留
-
-如果后续需要进一步压低开销，建议优先做两点优化：
-
-1. 将网络进程排行刷新频率降为低于主刷新频率（如每 3~5 秒采样一次）
-2. 将网络统计从外部 `ss` 命令迁移为更底层的 `/proc` / `netlink` 方案，减少子进程启动成本
+启用排行后，独立的原生采集器按设置的刷新间隔持续采集三组排行。收起菜单只缓存最新结果，不渲染排行；重新展开时显示最近一次有效结果。关闭排行开关或禁用扩展时，退出采集器并清空缓存。开销随进程数、连接数和采样频率变化。
 
 ## 常见问题
 
