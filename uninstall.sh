@@ -61,14 +61,9 @@ if [ ! -d "$EXTENSION_DIR" ]; then
     echo "========================================="
     echo ""
     if [ "$SESSION_TYPE" = "wayland" ]; then
-        echo "[Wayland 会话] 请注销并重新登录"
-        echo "  方法 1: 点击右上角系统菜单 → 注销 → 重新登录"
-        echo "  方法 2: 运行命令: gnome-session-quit --logout --no-prompt"
+        echo "[Wayland 会话] 请保存工作后注销并重新登录"
     else
-        echo "[X11 会话] 请按以下任一方式重启:"
-        echo "  方法 1: 按 Alt+F2，输入 'r'，然后按 Enter（推荐）"
-        echo "  方法 2: 运行命令: killall -3 gnome-shell"
-        echo "  方法 3: 运行命令: dbus-send --session --dest=org.gnome.Shell --type=method_call /org/gnome/Shell org.gnome.Shell.Eval string:'global.restart()'"
+        echo "[X11 会话] 按 Alt+F2，输入英文 'r'，然后按 Enter"
     fi
 else
     echo ""

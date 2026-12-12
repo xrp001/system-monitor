@@ -74,7 +74,7 @@ echo "安装 Schema 到系统目录..."
 if command -v sudo &>/dev/null; then
     sudo cp "$SOURCE_DIR/schemas/org.gnome.shell.extensions.system-monitor-beautiful.gschema.xml" /usr/share/glib-2.0/schemas/ 2>/dev/null || true
     sudo glib-compile-schemas /usr/share/glib-2.0/schemas/ 2>/dev/null || true
-    echo "  Schema 已安装到系统目录"
+    echo "  已尝试安装系统级 Schema，未校验结果"
 else
     echo "  跳过系统 Schema 安装（需要 sudo 权限）"
 fi
@@ -89,7 +89,7 @@ echo "验证扩展状态..."
 if gnome-extensions list 2>/dev/null | grep -q "$EXTENSION_UUID"; then
     echo ""
     echo "========================================="
-    echo "  安装成功！"
+    echo "  已识别扩展，请重载桌面后确认启用状态。"
     echo "========================================="
     echo ""
     gnome-extensions info "$EXTENSION_UUID" 2>/dev/null
@@ -102,14 +102,9 @@ if gnome-extensions list 2>/dev/null | grep -q "$EXTENSION_UUID"; then
     echo "========================================="
     echo ""
     if [ "$SESSION_TYPE" = "wayland" ]; then
-        echo "[Wayland 会话] 请注销并重新登录"
-        echo "  方法 1: 点击右上角系统菜单 → 注销 → 重新登录"
-        echo "  方法 2: 运行命令: gnome-session-quit --logout --no-prompt"
+        echo "[Wayland 会话] 请保存工作后注销并重新登录"
     else
-        echo "[X11 会话] 请按以下任一方式重启:"
-        echo "  方法 1: 按 Alt+F2，输入 'r'，然后按 Enter（推荐）"
-        echo "  方法 2: 运行命令: killall -3 gnome-shell"
-        echo "  方法 3: 运行命令: dbus-send --session --dest=org.gnome.Shell --type=method_call /org/gnome/Shell org.gnome.Shell.Eval string:'global.restart()'"
+        echo "[X11 会话] 按 Alt+F2，输入英文 'r'，然后按 Enter"
     fi
 else
     echo ""
@@ -121,14 +116,11 @@ else
     SESSION_TYPE=$(echo $XDG_SESSION_TYPE)
     echo "请尝试以下步骤:"
     if [ "$SESSION_TYPE" = "wayland" ]; then
-        echo "  1. 注销并重新登录（Wayland 会话）"
+        echo "  1. 保存工作后注销并重新登录（Wayland 会话）"
         echo "     - 点击右上角系统菜单 → 注销 → 重新登录"
-        echo "     - 或运行: gnome-session-quit --logout --no-prompt"
     else
         echo "  1. 重启 GNOME Shell（X11 会话）"
-        echo "     - 方法 1: 按 Alt+F2，输入 'r'，然后按 Enter"
-        echo "     - 方法 2: 运行: killall -3 gnome-shell"
-        echo "     - 方法 3: 运行: dbus-send --session --dest=org.gnome.Shell --type=method_call /org/gnome/Shell org.gnome.Shell.Eval string:'global.restart()'"
+        echo "     - 按 Alt+F2，输入 'r'，然后按 Enter"
     fi
     echo "  2. 运行: gnome-extensions enable $EXTENSION_UUID"
     echo "  3. 使用 'Extensions' 应用查看扩展状态"
